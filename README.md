@@ -1,26 +1,37 @@
-# Claude Agent Dashboard
+# ATD — Agent Team Dashboard
 
-Local UI for launching, watching, and replaying Claude Code multi-agent sessions.
+A local tool for **observing and understanding** Claude Code agent teams.
 
-The current app is centered on three workflows:
+## Why this exists
 
-- Launch a new headless Claude team session from the UI.
-- Watch a running session live with full conversation and per-agent thinking lanes.
-- Replay any past session, including ones predating this dashboard.
+Agent teams move at machine speed. A coordinator spawns three subagents, sends them prompts, reads their replies, routes summaries between them, calls another round — and it's all over in 30 seconds. You can't follow it as it happens. By the time you scroll to the right window, the messages are gone, the team has been deleted, and Claude Code has cleaned up after itself.
 
-The frontend is React + Vite. The backend is Express + WebSocket. The pipeline ingests Claude's append-only JSONL transcripts and the spawned process's stream-json stdout into a canonical event log.
+This is a problem for anyone who wants to actually understand what their team did. Did the skeptic VC ask the right questions? Did the founder pivot under pressure? Did the lead route the wrong message to the wrong agent? The runtime is too fast to read live, and Claude Code does not preserve a faithful record after the fact — inbox files are mutable and get wiped during teardown, archives are lossy if they exist at all.
 
-## How It Works
+Anthropic hasn't built this. So I did.
 
-The dashboard does not poll inbox files or watch mutable team state. That approach raced session teardown — anything not captured before Claude cleaned up was lost. This rewrite uses **append-only sources only**:
+ATD is **not** a metrics dashboard, a management console, or a way to control agents mid-run. There's exactly one moment of intervention: the prompt that starts the session. After that, you watch. The whole point is to let the team run unimpeded and capture everything they do, so you can read it back at human speed and learn from it.
 
-1. The spawned `claude -p --output-format stream-json --verbose` process's stdout — a complete event stream of the lead's actions, including the spawn handshake (`system.init`).
-2. The lead's transcript at `~/.claude/projects/<projectDir>/<sessionId>.jsonl` — every `<teammate-message>` reply, every tool call, every thinking block, with millisecond timestamps.
-3. Each subagent's transcript in `<sessionId>/subagents/agent-<id>.jsonl` plus its sibling `.meta.json` mapping `agent-<id>` to the human-friendly name (`founder`, `optimist-VC`, etc.).
+The design follows from that purpose:
 
-A small adapter translates each source into a single canonical event shape (`SessionEvent`). Events are appended to `~/.claude/atd/sessions/<sessionId>.ndjson` as they arrive and broadcast over WebSocket. The same canonical events power both the live view and historical replay — there is one render path, not two.
+- **Capture, don't sample.** Every event the team produces is appended to disk the moment it appears. Nothing is reconstructed at teardown from polled state — that approach raced the team's own cleanup and lost data.
+- **One canonical format.** Claude Code's transcript format will change. The adapter at the read boundary translates everything into our own append-only event log; downstream readers never depend on the upstream format.
+- **Render the unknown.** Unrecognized events show as a generic chip with the raw payload. A format change is visible, not silent.
+- **Replay is the same thing as observe.** A finished session and a running one are rendered by the same component reading the same events. The only difference is whether the file is still being appended to.
 
-### Canonical Event Schema
+If you want metrics, dashboards, alerts, or workflow automation, this isn't it. If you want to read what your team actually said and did, this is.
+
+## How it works
+
+The pipeline ingests three append-only sources:
+
+1. **Spawned process stdout.** `claude -p --output-format stream-json --verbose` emits a complete event stream, including the `system.init` handshake that gives us the real session ID.
+2. **Lead transcript** at `~/.claude/projects/<projectDir>/<sessionId>.jsonl` — every `<teammate-message>` reply, every tool call, every thinking block.
+3. **Subagent transcripts** in `<sessionId>/subagents/agent-<id>.jsonl` plus their sibling `.meta.json` files, which map the internal `agent-<id>` to the human-friendly name (`founder`, `cardiologist`, etc.).
+
+A small adapter translates each source line into a canonical `SessionEvent`. Events are appended to `~/.claude/atd/sessions/<sessionId>.ndjson` as they arrive and broadcast over WebSocket. Live view and replay both consume the same canonical events through the same React components.
+
+### Canonical event schema
 
 ```ts
 type SessionEvent = {
@@ -39,28 +50,11 @@ type SessionEvent = {
 }
 ```
 
-Anything the adapter doesn't recognize becomes `kind: "unknown"` with the raw payload preserved — it never throws or silently drops data. The UI shows a small drift indicator when unknown events appear so format changes are visible instead of silent.
+When the adapter sees something it can't classify, it emits `kind: "unknown"` with the raw line preserved. The UI shows a small drift indicator so format changes surface visibly instead of corrupting the record.
 
-## Resilience
+## Quick start
 
-These principles shape every part of the pipeline:
-
-- **Single intake point, canonical internal model.** One adapter at the read boundary; everything downstream reads only canonical events.
-- **Snapshot to our own format on arrival.** Once translated, events are appended to our NDJSON. Past sessions replay even if Claude Code's format changes.
-- **Layered fallbacks.** Stream-json + lead JSONL + subagent JSONLs are independent sources; at least one survives most format changes.
-- **Render the unknown, never drop it.** Unrecognized events render as a generic chip with the raw data, keeping sessions readable through drift.
-- **Discover, don't hardcode.** The session ID comes from the spawn's `system.init` event, not from watching `~/.claude/teams`.
-- **Observed, not expected, end-of-session.** Process exit, `TeamDelete`, stream-json `result`, or user clicking Stop — any of those flips the session to ended.
-- **Fresh reconstruction wins.** When the JSONL files are still on disk, `/api/sessions/:id/events` re-runs the latest adapter on them rather than serving the cached NDJSON. Adapter improvements automatically apply to past sessions.
-
-## Quick Start
-
-### Prerequisites
-
-- Node.js 18+
-- A local `claude` CLI installation if you want to launch sessions from the UI
-
-### Install and Run
+Requires Node.js 18+ and a local `claude` CLI installation.
 
 ```bash
 npm install
@@ -68,112 +62,87 @@ npm run build
 npm start
 ```
 
-Open [http://localhost:3001](http://localhost:3001).
+Open <http://localhost:3001>. There is no login — this is a local-only tool.
 
-### Development
+For development, run the backend (`npm run server`) and Vite dev server (`npm run dev`) in separate terminals. The dev server runs on <http://localhost:5173> and proxies API/WebSocket calls to port 3001.
 
-Backend only:
+## Launching a session
 
-```bash
-npm run server
-```
+Click `+ start new session`, type your task, pick the lead and default subagent models, optionally override individual agent models, and launch.
 
-Frontend dev server:
+The launch wrapper instructs the lead to use the persistent-team pattern explicitly — `TeamCreate` followed by `Agent({team_name, name, ...})` for each member — so spawned subagents inherit the team MCP toolset (including `SendMessage`). Without that, the lead sometimes drops into the isolated-subagent pattern, where members can't reply with structured messages and the conversation degrades to text-only tool results.
 
-```bash
-npm run dev
-```
+The endpoint waits for the spawn's `system.init` event before responding, so you get the real session ID back. No polling to discover what got created.
 
-The Vite dev server runs on `http://localhost:5173` and talks to the backend on `http://localhost:3001`.
+## Reading a session
 
-## Session Launching
+The session view has two lanes:
 
-The launcher posts to `POST /api/start-session` and spawns a headless `claude` process. The prompt is wrapped to instruct the lead to use the **persistent-team pattern** — `TeamCreate` followed by `Agent({team_name, name, ...})` for each member — so spawned subagents inherit the team MCP toolset and can reply via `SendMessage`. Without that explicit instruction, the lead sometimes drops into the isolated-subagent pattern, where members are spawned without `team_name` and have no `SendMessage` tool to reply with.
+- **Conversation** — every `team_message` between team members in chronological order. Spawn prompts are surfaced here too, with a yellow `SPAWN` chip, so the causal chain is complete (otherwise the agent's first reply looks acausal — it was responding to the spawn, not to the first `SendMessage`).
+- **Thinking** — per-agent transcripts (one tab per member): thinking blocks, assistant text, tool calls and results, idle notifications, and any subagent-tool calls the lead made (general-purpose, Explore, etc.). Per-tab scroll positions are preserved across switches.
 
-You can set:
+A `PROMPT` banner pinned at the top shows your original task with the launch wrapper and trailing model directives stripped. Auto-scroll only follows the tail when you're already near the bottom — scrolling up to read pauses the follow.
 
-- one lead model (`opus`, `sonnet`, `haiku`)
-- one default sub-agent model
-- optional per-agent overrides by exact agent name
+A finished session looks identical to a running one minus the `● live` badge. Both run through `projectEvents()` over the same canonical event stream.
 
-The endpoint waits for the `system.init` stream-json event before responding, so the response carries the real session ID — no polling required to discover it.
-
-## Live vs Replay Behavior
-
-Both modes use the exact same `SessionView` component fed by the same canonical event projection. The only difference is whether it's `follow: true` (subscribed to WS for new events) or `follow: false` (read once from `/api/sessions/:id/events`).
-
-UX details:
-
-- The conversation lane shows team messages with a `SPAWN` chip on the lead's initial spawn prompts so the causal chain is visible.
-- A `PROMPT` banner pinned at the top of the conversation lane shows the user's actual task (with the launch wrapper preamble and trailing model directives stripped).
-- Per-agent scroll positions are preserved across tab switches.
-- Auto-scroll only follows the tail when the user is already near the bottom — scrolling up to read pauses the follow.
-
-## Session Titles
+## Session titles
 
 Sessions are titled in priority order:
 
 1. `team_create.teamName` if the lead called `TeamCreate` with a name.
 2. A quoted phrase in the prompt (`"Cardinal Bowl"` → `cardinal-bowl`).
-3. A "called X" / "named X" pattern.
-4. A topic preposition (`about whether tipping…` → `tipping`).
+3. A `called X` / `named X` pattern.
+4. A topic preposition (`about whether tipping...` → `tipping`).
 5. The first 1–2 distinctive content words from the prompt, after stopword filtering.
 6. The first 8 characters of the session ID as last resort.
 
-## API Surface
+## API
 
 Canonical session pipeline:
 
 - `POST /api/start-session` — spawn a session, returns the real session ID after `system.init`
 - `POST /api/stop-session/:id` — stop a running session (id can be either launch handle or canonical session ID)
-- `GET /api/sessions` — list canonical sessions (live + ended)
-- `GET /api/sessions/:id/events` — full event array; prefers fresh JSONL reconstruction when available
-- `GET /api/reconstruct/:sessionId` — explicit reconstruction from on-disk JSONL files
+- `GET  /api/sessions` — list canonical sessions (live + ended)
+- `GET  /api/sessions/:id/events` — full event array; prefers fresh JSONL reconstruction when available
+- `GET  /api/reconstruct/:sessionId` — explicit reconstruction from on-disk JSONL files
 
-Legacy archive support (read-only):
+Legacy archive support (read-only — for archives written by older versions or other tools):
 
-- `GET /api/archive` — list legacy archive JSON files in `~/.claude/archive`
-- `GET /api/archive/:filename` — fetch a legacy archive
+- `GET  /api/archive` — list legacy archive JSON files in `~/.claude/archive`
+- `GET  /api/archive/:filename` — fetch one
 
 WebSocket on port `3001` broadcasts:
 
 - `session_event` — `{ type, sessionId, event }` for every canonical event
-- `session_list_update` — fired on session start/end so the picker can refresh
+- `session_list_update` — fires on session start/end so the picker refreshes
 
-## Storage Layout
+## Storage layout
 
 - `~/.claude/atd/sessions/<sessionId>.ndjson` — canonical event log per session, append-only
 - `~/.claude/projects/<projectDir>/<sessionId>.jsonl` — Claude's lead transcript (read-only consumer)
 - `~/.claude/projects/<projectDir>/<sessionId>/subagents/agent-*.jsonl` — Claude's per-subagent transcripts and `.meta.json` sidecars
 - `~/.claude/archive/*.json` — legacy archive files (read-only; new sessions don't write here)
 
-## Authentication
-
-The current build is effectively local-only:
-
-- `GET /api/auth/required` returns `required: false`
-- API auth middleware is bypassed for local use
-
 ## Tests
 
 ```bash
-npm test            # all unit + projection tests
+npm test
 npm run test:coverage
-npm run test:e2e    # Playwright dashboard tests
+npm run test:e2e    # Playwright
 ```
 
 Notable suites:
 
-- `test/adapter.test.js` — every event-translation rule for the JSONL and stream-json sources.
-- `test/reconstruct-tipping-debate.test.js` — end-to-end parity test that reconstructs an entire archived session from raw JSONL fixtures and asserts both opening statements and rebuttals appear verbatim with the right attribution.
-- `test/deriveTitle.test.js` — title slug heuristics, including regression coverage for past failure modes (`following-completion`, `stanford` from "on Stanford campus", trailing model-directive leaks).
+- `test/adapter.test.js` — every event-translation rule, both directions.
+- `test/reconstruct-tipping-debate.test.js` — end-to-end parity test that reconstructs the entire `tipping-debate` session from raw JSONL fixtures and asserts both opening statements and rebuttals appear verbatim with the right attribution.
+- `test/deriveTitle.test.js` — title slug heuristics, with regression coverage for past failure modes (`following-completion` from the wrapper preamble, `stanford` from "on Stanford campus", trailing model-directive leaks).
 
 ## Scripts
 
 ```bash
-npm start            # serve built frontend + backend
+npm start            # serve built frontend + backend on :3001
 npm run server       # backend only
-npm run dev          # frontend Vite dev server
+npm run dev          # frontend Vite dev server (proxies to :3001)
 npm run build        # production frontend build
 npm test
 ```

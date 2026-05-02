@@ -7,19 +7,11 @@ import { ArchivePicker } from './components/ArchivePicker';
 import { legacyToProjection, projectEvents, deriveTitleFromPrompt } from './utils/projectEvents.js';
 
 function App() {
-  const [authStatus, setAuthStatus] = useState(null);
   const [activeSessionId, setActiveSessionId] = useState(null);
   const [selectedReplay, setSelectedReplay] = useState(null); // { format: 'v1' | 'legacy', id, ... }
   // Tracks whether we've already attempted the on-mount auto-pick of a running
   // session. After Back is clicked, we DON'T want to immediately re-pick it.
   const autoPickedRef = React.useRef(false);
-
-  useEffect(() => {
-    fetch('/api/auth/required')
-      .then(r => r.json())
-      .then(d => setAuthStatus({ required: d.required, setup: d.setup }))
-      .catch(() => setAuthStatus({ required: false, setup: false }));
-  }, []);
 
   const wsUrl = `ws://${window.location.hostname}:3001`;
   const { isConnected, subscribe, lastMessage } = useWebSocket(wsUrl);
@@ -63,18 +55,6 @@ function App() {
   const handleLaunched = (sessionId) => {
     if (sessionId) setActiveSessionId(sessionId);
   };
-
-  if (authStatus === null) {
-    return (
-      <div style={{
-        height: '100vh', background: '#0f172a',
-        display: 'flex', alignItems: 'center', justifyContent: 'center',
-        color: '#4b5563', fontFamily: 'ui-monospace, monospace', fontSize: 13,
-      }}>
-        loading…
-      </div>
-    );
-  }
 
   if (activeSessionId) {
     const teamCreate = live.events.find((e) => e.kind === 'team_create');

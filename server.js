@@ -19,114 +19,10 @@ const config = require('./config');
 const { SessionRecorder } = require('./server/sessionRecorder');
 const sessionStore = require('./server/sessionStore');
 
-const IS_WINDOWS = process.platform === 'win32';
-
-/**
- * Restricts file permissions to the current user only (cross-platform).
- * On Windows uses icacls; on Unix uses chmod 600.
- * @param {string} filePath - Absolute path to the file to lock down
- * @returns {Promise<void>}
- */
-async function lockFilePermissions(filePath) {
-  if (IS_WINDOWS) {
-    // Remove all inherited permissions, grant full control to current user only
-    const escaped = filePath.replace(/\//g, '\\');
-    await new Promise((resolve) => {
-      exec(`icacls "${escaped}" /inheritance:r /grant:r "%USERNAME%":F`, resolve);
-    });
-  } else {
-    await fs.chmod(filePath, 0o600);
-  }
-}
-
 const app = express();
 const server = http.createServer(app);
 
-// --- Password Authentication (always required) ---
-// Password stored as scrypt hash in ~/.claude/dashboard.key
-// Format: <hex-salt>:<hex-hash>
-//
-// Auth token lifecycle: the token is stored in the browser's sessionStorage.
-// This means it is NOT protected by HttpOnly (sessionStorage is accessible to JS),
-// but it is automatically cleared when the browser tab/window is closed. For a
-// localhost-only developer tool this is an acceptable tradeoff: XSS risk is minimal
-// on localhost and the short-lived session scope limits exposure.
-const KEY_FILE = path.join(os.homedir(), '.claude', 'dashboard.key');
-let authToken = crypto.randomBytes(32).toString('hex');
-
-// OWASP-recommended scrypt parameters (minimum): N=16384, r=8, p=1
-const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 };
-
-/**
- * Hashes a password using scrypt with a random 16-byte salt.
- * @param {string} password - The plaintext password to hash
- * @returns {Promise<string>} The stored format "hex-salt:hex-hash"
- */
-async function hashPassword(password) {
-  const salt = crypto.randomBytes(16);
-  const hash = await new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, 32, SCRYPT_PARAMS, (err, derived) => {
-      if (err) reject(err); else resolve(derived);
-    });
-  });
-  return `${salt.toString('hex')}:${hash.toString('hex')}`;
-}
-
-/**
- * Verifies a plaintext password against a stored scrypt hash using timing-safe comparison.
- * @param {string} password - The plaintext password to verify
- * @param {string} stored - The stored "hex-salt:hex-hash" string
- * @returns {Promise<boolean>} True if the password matches
- */
-async function verifyPassword(password, stored) {
-  const [saltHex, hashHex] = stored.split(':');
-  if (!saltHex || !hashHex) return false;
-  const salt = Buffer.from(saltHex, 'hex');
-  const expected = Buffer.from(hashHex, 'hex');
-  const derived = await new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, 32, SCRYPT_PARAMS, (err, d) => {
-      if (err) reject(err); else resolve(d);
-    });
-  });
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
-}
-
-async function loadStoredHash() {
-  try {
-    const data = await fs.readFile(KEY_FILE, 'utf8');
-    return data.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
-// storedHash is null when no password has been set yet (first run)
-let storedHash = null;
-(async () => {
-  storedHash = await loadStoredHash();
-
-  // Security check: warn if the key file is world-readable, and auto-fix if possible
-  try {
-    const keyStats = await fs.stat(KEY_FILE);
-    if (keyStats.mode & 0o004) {
-      console.warn('WARNING: dashboard.key has loose permissions — fixing automatically...');
-      try {
-        await lockFilePermissions(KEY_FILE);
-        console.log('✓ dashboard.key permissions fixed.');
-      } catch {
-        const fix = IS_WINDOWS
-          ? `icacls "${KEY_FILE}" /inheritance:r /grant:r "%USERNAME%":F`
-          : `chmod 600 ${KEY_FILE}`;
-        console.warn(`  Could not fix automatically. Run manually: ${fix}`);
-      }
-    }
-  } catch {
-    // Key file does not exist yet (first run) — nothing to check
-  }
-})();
-
-console.log('🔒 Password authentication is ENABLED');
+// Local-only tool — no authentication.
 
 const wss = new WebSocket.Server({
   server,
@@ -156,15 +52,6 @@ const limiter = rateLimit({
 });
 
 app.use('/api/', limiter);
-
-// Stricter rate limiter for auth endpoints: max 5 requests per 15 minutes per IP
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 5,
-  message: 'Too many authentication attempts, please try again later.',
-  standardHeaders: true,
-  legacyHeaders: false
-});
 
 // Restrict CORS to localhost only for security
 app.use(cors({
@@ -205,65 +92,6 @@ app.use('/api/', (req, res, next) => {
   next();
 });
 
-// --- Auth endpoints ---
-// Returns { required: false } to skip auth on local machine
-app.get('/api/auth/required', (req, res) => {
-  res.json({ required: false, setup: false });
-});
-
-// First-time setup — only works when no password is stored yet
-app.post('/api/auth/setup', authLimiter, async (req, res) => {
-  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-    return res.status(400).json({ error: 'Invalid request body' });
-  }
-  if (storedHash) {
-    return res.status(403).json({ error: 'Password already set' });
-  }
-  const { password } = req.body;
-  if (!password || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Password must be at least 8 characters' });
-  }
-  try {
-    storedHash = await hashPassword(password);
-    const claudeDir = path.join(os.homedir(), '.claude');
-    validatePath(KEY_FILE, claudeDir);
-    await fs.mkdir(path.dirname(KEY_FILE), { recursive: true });
-    await fs.writeFile(KEY_FILE, storedHash, { mode: 0o600 });
-    await lockFilePermissions(KEY_FILE);
-    authToken = crypto.randomBytes(32).toString('hex');
-    res.json({ token: authToken });
-  } catch (err) {
-    console.error('Auth setup error:', err.message);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-app.post('/api/auth/login', authLimiter, async (req, res) => {
-  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
-    return res.status(400).json({ error: 'Invalid request body' });
-  }
-  if (!storedHash) {
-    return res.status(403).json({ error: 'No password set — complete setup first' });
-  }
-  const { password } = req.body;
-  if (!password || typeof password !== 'string') {
-    return res.status(400).json({ error: 'Password is required' });
-  }
-  try {
-    const valid = await verifyPassword(password, storedHash);
-    if (!valid) {
-      return res.status(401).json({ error: 'Invalid password' });
-    }
-    // Rotate token on every successful login so each session gets a fresh token
-    authToken = crypto.randomBytes(32).toString('hex');
-    res.json({ token: authToken });
-  } catch (err) {
-    console.error('Auth login error:', err.message);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// --- Unauthenticated utility endpoints (before auth middleware) ---
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'healthy',
@@ -280,9 +108,6 @@ app.get('/api/health', (req, res) => {
 app.get('/api/version', (req, res) => {
   res.json({ version: require('./package.json').version, node: process.version });
 });
-
-// --- Auth middleware disabled for local use ---
-app.use('/api/', (req, res, next) => next());
 
 // Serve pre-built frontend from dist/ (used when installed as global npm package)
 app.use(express.static(path.join(__dirname, 'dist')));
